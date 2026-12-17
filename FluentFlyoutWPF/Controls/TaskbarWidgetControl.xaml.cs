@@ -457,6 +457,7 @@ public partial class TaskbarWidgetControl : UserControl
             ? timedWords
             : [new LyricsWord { Text = line.Text, StartMs = line.StartMs, EndMs = line.EndMs }];
 
+        double[] prefixWidths = MeasurePrefixWidths(_actualArtist);
         int cursor = 0;
         foreach (LyricsWord word in words)
         {
@@ -482,8 +483,8 @@ public partial class TaskbarWidgetControl : UserControl
                         ? wordIndex + characterOffsets[characterIndex + 1]
                         : endIndex;
                     _karaokeCharacters.Add((
-                        MeasureArtistText(_actualArtist[..startIndex]),
-                        MeasureArtistText(_actualArtist[..characterEndIndex]),
+                        prefixWidths[startIndex],
+                        prefixWidths[characterEndIndex],
                         word.StartMs + (characterDuration * characterIndex),
                         word.StartMs + (characterDuration * (characterIndex + 1))));
                 }
@@ -608,6 +609,37 @@ public partial class TaskbarWidgetControl : UserControl
     }
 
     private double MeasureArtistText(string text) => MeasureText(SongArtist, text);
+
+    /// <summary>
+    /// The rendered width of text[..i] for every index i, in time linear in the
+    /// text's length: each grapheme is measured once, the sums are scaled to
+    /// the whole line's measured width, and an index inside a grapheme gets the
+    /// width at that grapheme's start.
+    /// </summary>
+    private double[] MeasurePrefixWidths(string text)
+    {
+        double[] widths = new double[text.Length + 1];
+        int[] offsets = System.Globalization.StringInfo.ParseCombiningCharacters(text);
+        double sum = 0;
+        for (int index = 0; index < offsets.Length; index++)
+        {
+            int start = offsets[index];
+            int end = index + 1 < offsets.Length ? offsets[index + 1] : text.Length;
+            for (int inside = start; inside < end; inside++)
+                widths[inside] = sum;
+            sum += MeasureArtistText(text[start..end]);
+            widths[end] = sum;
+        }
+
+        double fullWidth = MeasureArtistText(text);
+        if (sum > 0 && fullWidth > 0)
+        {
+            double scale = fullWidth / sum;
+            for (int index = 0; index < widths.Length; index++)
+                widths[index] *= scale;
+        }
+        return widths;
+    }
 
     private static double MeasureText(System.Windows.Controls.TextBlock textBlock, string text)
     {

@@ -113,6 +113,7 @@ internal sealed class SpicyLyricsApiClient : IDisposable
                 lines.Add(line);
         }
 
+        LyricsLimits.Apply(lines);
         if (lines.Count == 0)
             return null;
 

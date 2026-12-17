@@ -40,6 +40,14 @@ public sealed class LyricsBridgeService : IDisposable
     /// </summary>
     public event Action<string, JsonElement>? CommandReceived;
 
+    // Only the Spotify desktop client's page may connect. Browsers always send
+    // Origin on WebSocket upgrades and a web page cannot forge it, so this
+    // keeps any site open in a browser from driving the bridge.
+    private const string AllowedOrigin = "https://xpui.app.spotify.com";
+
+    // A full song's word-timed lyrics are well under 200 KB.
+    private const int MaxMessageBytes = 1024 * 1024;
+
     private static readonly HashSet<string> CommandTypes =
         ["hello", "getSettings", "setSetting", "openSettings", "quit"];
 
@@ -103,6 +111,15 @@ public sealed class LyricsBridgeService : IDisposable
         if (!context.Request.IsWebSocketRequest)
         {
             await WriteHealthResponseAsync(context);
+            return;
+        }
+
+        string? origin = context.Request.Headers["Origin"];
+        if (!string.Equals(origin, AllowedOrigin, StringComparison.OrdinalIgnoreCase))
+        {
+            Logger.Warn("Lyrics bridge refused a WebSocket connection from origin {0}", origin ?? "(none)");
+            context.Response.StatusCode = 403;
+            context.Response.Close();
             return;
         }
 
@@ -192,6 +209,13 @@ public sealed class LyricsBridgeService : IDisposable
                 if (result.MessageType == WebSocketMessageType.Close)
                 {
                     await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "bye", CancellationToken.None);
+                    return;
+                }
+
+                if (stream.Length + result.Count > MaxMessageBytes)
+                {
+                    Logger.Warn("Lyrics bridge closed a connection that sent a message over {0} bytes", MaxMessageBytes);
+                    await socket.CloseAsync(WebSocketCloseStatus.MessageTooBig, "message too big", CancellationToken.None);
                     return;
                 }
 
@@ -426,6 +450,7 @@ public sealed class LyricsBridgeService : IDisposable
         {
             _state.Lines = JsonSerializer.Deserialize<List<LyricsLine>>(linesElement.GetRawText(), SerializerOptions) ?? [];
             _state.Lines.RemoveAll(line => string.IsNullOrWhiteSpace(line.Text));
+            LyricsLimits.Apply(_state.Lines);
             _state.Lines.Sort((a, b) => a.StartMs.CompareTo(b.StartMs));
             NormalizeLineEndTimes(_state.Lines, _state.DurationMs);
         }
@@ -626,6 +651,25 @@ public sealed class LyricsBridgeState
             UpdatedAt = UpdatedAt,
             Lines = Lines.Select(line => line.Clone()).ToList()
         };
+    }
+}
+
+/// <summary>
+/// Bounds on lyrics from the bridge or the API, so one bad payload cannot make
+/// the taskbar widget lay out an enormous line on the UI thread.
+/// </summary>
+internal static class LyricsLimits
+{
+    public const int MaxLines = 2000;
+    public const int MaxLineLength = 500;
+    public const int MaxWordsPerLine = 500;
+
+    public static void Apply(List<LyricsLine> lines)
+    {
+        lines.RemoveAll(line => line.Text.Length > MaxLineLength
+            || line.Words is { Count: > MaxWordsPerLine });
+        if (lines.Count > MaxLines)
+            lines.RemoveRange(MaxLines, lines.Count - MaxLines);
     }
 }
 
