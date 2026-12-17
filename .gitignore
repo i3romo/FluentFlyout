@@ -369,3 +369,7 @@ FodyWeavers.xsd
 .vscode/
 
 Website/tailwindcss.exe
+
+# Font files are not redistributable; place them in FluentFlyoutWPF/Fonts locally.
+FluentFlyoutWPF/Fonts/SpotifyMixUI-*.ttf
+FluentFlyoutWPF/Fonts/MiSans-*.ttf

@@ -19,6 +19,7 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -56,9 +57,14 @@ public partial class MainWindow : MicaWindow
     private bool _centerTitleArtist = SettingsManager.Current.CenterTitleArtist;
     private bool _seekBarEnabled = SettingsManager.Current.SeekbarEnabled;
     private bool _alwaysDisplay = SettingsManager.Current.MediaFlyoutAlwaysDisplay;
+    private bool _lyricsShowInMediaFlyout = SettingsManager.Current.LyricsShowInMediaFlyout;
+    private bool _lyricsCurrentLineOnly = SettingsManager.Current.LyricsCurrentLineOnly;
+    private bool _lyricsVisibleInFlyout = false;
+    private string _lastAnimatedLyric = string.Empty;
     private bool _mediaSessionSupportsSeekbar = false; // default off to handle initialization
     private bool _acrylicEnabled = false; // default off to handle initialization
     private int _themeOption = SettingsManager.Current.AppTheme;
+    private readonly LyricsBridgeService _lyricsBridgeService = new();
 
     static Mutex singleton = new Mutex(true, "FluentFlyout"); // to prevent multiple instances of the app
     private NextUpWindow? nextUpWindow = null; // to prevent multiple instances of NextUpWindow
@@ -86,8 +92,15 @@ public partial class MainWindow : MicaWindow
         InitializeComponent();
         WindowHelper.SetTopmost(this); // more prevention of fullscreen apps minimizing
 
+        SpotifyLaunchAction spotifyLaunch = ParseSpotifyLaunchAction(Environment.GetCommandLineArgs());
+
         if (!singleton.WaitOne(TimeSpan.Zero, true)) // if another instance is already running, close this one
         {
+            // The Spotify watcher started us but an instance is already running:
+            // leave it alone instead of popping its settings window.
+            if (spotifyLaunch == SpotifyLaunchAction.Start)
+                Environment.Exit(0);
+
             // Signal the existing instance to open settings
             Task.Run(() =>
             {
@@ -142,13 +155,8 @@ public partial class MainWindow : MicaWindow
         // RestoreSettings may replace SettingsManager.Current instance, so rebind DataContext.
         DataContext = SettingsManager.Current;
 
-        if (SettingsManager.Current.Startup == true) // add to startup programs if enabled, needs improvement
-        {
-            RegistryKey? key = Registry.CurrentUser.OpenSubKey("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", true);
-            string? executablePath = Environment.ProcessPath;
-            if (key != null && executablePath != null)
-                key.SetValue("FluentFlyout", executablePath);
-        }
+        // Startup list: the Spotify watcher, or FluentFlyout itself when Startup is on.
+        Task.Run(ApplySpotifyLaunchMode);
 
         // display tray icon if enabled
         if (!SettingsManager.Current.NIconHide)
@@ -159,6 +167,11 @@ public partial class MainWindow : MicaWindow
         cts = new CancellationTokenSource();
 
         mediaManager.Start();
+        _lyricsBridgeService.StateChanged += LyricsBridgeService_StateChanged;
+        // The bridge also carries the Spotify settings panel, so it always runs.
+        // LyricsBridgeEnabled only controls whether lyrics are displayed.
+        _lyricsBridgeService.Start();
+        InitializeSpotifyHost(spotifyLaunch);
 
         _hookProc = HookCallback;
         _hookId = SetHook(_hookProc);
@@ -787,6 +800,7 @@ public partial class MainWindow : MicaWindow
         Logger.Debug("Session closed: " + (mediaSession.Id).ToString());
 #endif
         UpdateTaskbar();
+        UpdateLyricsUi(_lyricsBridgeService.Current);
     }
 
     private static IntPtr SetHook(LowLevelKeyboardProc proc) // set the keyboard hook
@@ -975,7 +989,9 @@ public partial class MainWindow : MicaWindow
             _playerInfoEnabled != SettingsManager.Current.PlayerInfoEnabled ||
             _centerTitleArtist != SettingsManager.Current.CenterTitleArtist ||
             _seekBarEnabled != SettingsManager.Current.SeekbarEnabled ||
-            _alwaysDisplay != SettingsManager.Current.MediaFlyoutAlwaysDisplay)
+            _alwaysDisplay != SettingsManager.Current.MediaFlyoutAlwaysDisplay ||
+            _lyricsShowInMediaFlyout != SettingsManager.Current.LyricsShowInMediaFlyout ||
+            _lyricsCurrentLineOnly != SettingsManager.Current.LyricsCurrentLineOnly)
             UpdateUILayout();
 
         // sometimes mediaSession.ControlSession can be null
@@ -1125,6 +1141,7 @@ public partial class MainWindow : MicaWindow
                 SongInfoStackPanel.ToolTip = string.Empty;
                 SongInfoStackPanel.ToolTip += !String.IsNullOrEmpty(songInfo.Title) ? songInfo.Title : string.Empty;
                 SongInfoStackPanel.ToolTip += !String.IsNullOrEmpty(songInfo.Artist) ? "\n\n" + songInfo.Artist : string.Empty;
+                SongInfoStackPanel.ToolTip += !String.IsNullOrEmpty(LyricsCurrent.Text) ? "\n\n" + LyricsCurrent.Text : string.Empty;
 
                 // background blurred image
                 if (SettingsManager.Current.MediaFlyoutBackgroundBlur != 0)
@@ -1172,7 +1189,128 @@ public partial class MainWindow : MicaWindow
                     }
                 }
             }
+
+            UpdateLyricsUi(_lyricsBridgeService.Current);
         });
+    }
+
+    private void LyricsBridgeService_StateChanged(object? sender, LyricsBridgeState state)
+    {
+        // Lyric boundaries must not wait behind the continuously scheduled taskbar
+        // render frames. Background priority can leave the whole line visibly late.
+        Dispatcher.BeginInvoke(() =>
+        {
+            UpdateLyricsUi(state);
+            BroadcastLyricsStatus(state);
+        }, DispatcherPriority.Normal);
+    }
+
+    private bool IsSpotifySessionActive()
+    {
+        var activeSession = GetActiveMediaSession();
+        return activeSession?.Id?.Contains("Spotify", StringComparison.OrdinalIgnoreCase) == true;
+    }
+
+    public void EnsureLyricsBridgeStarted()
+    {
+        _lyricsBridgeService.Start();
+    }
+
+    private void UpdateLyricsUi(LyricsBridgeState state)
+    {
+        bool enabled = SettingsManager.Current.LyricsBridgeEnabled;
+        bool spotifyActive = IsSpotifySessionActive();
+        LyricsLine? currentLineData = enabled && spotifyActive ? state.CurrentLine : null;
+        string? currentLine = currentLineData?.Text;
+        bool japaneseLyrics = IsJapaneseLyrics(state, currentLine);
+        int? livePositionMs = state.PositionMs;
+        if (state.IsPlaying == true && livePositionMs is int snapshotPositionMs)
+        {
+            int queuedForMs = (int)Math.Max(0, (DateTimeOffset.UtcNow - state.UpdatedAt).TotalMilliseconds);
+            livePositionMs = snapshotPositionMs + queuedForMs;
+            if (state.DurationMs is int durationMs && durationMs > 0)
+                livePositionMs = Math.Min(livePositionMs.Value, durationMs);
+        }
+
+        taskbarWindow?.UpdateLyrics(
+            SettingsManager.Current.LyricsShowInTaskbar ? currentLineData : null,
+            livePositionMs,
+            state.IsPlaying == true,
+            japaneseLyrics);
+
+        bool showFlyoutLyrics =
+            enabled &&
+            spotifyActive &&
+            SettingsManager.Current.LyricsShowInMediaFlyout &&
+            !string.IsNullOrWhiteSpace(currentLine);
+
+        LyricsStackPanel.Visibility = showFlyoutLyrics ? Visibility.Visible : Visibility.Collapsed;
+
+        if (showFlyoutLyrics)
+        {
+            LyricsPrevious.Visibility = SettingsManager.Current.LyricsCurrentLineOnly ? Visibility.Collapsed : Visibility.Visible;
+            LyricsNext.Visibility = SettingsManager.Current.LyricsCurrentLineOnly ? Visibility.Collapsed : Visibility.Visible;
+            LyricsPrevious.Text = state.PreviousLine?.Text ?? string.Empty;
+            LyricsCurrent.Text = currentLine ?? string.Empty;
+            LyricsNext.Text = state.NextLine?.Text ?? string.Empty;
+            ApplyLyricsTypeface(japaneseLyrics);
+            AnimateCurrentLyric(currentLine);
+        }
+        else
+        {
+            LyricsPrevious.Text = string.Empty;
+            LyricsCurrent.Text = string.Empty;
+            LyricsNext.Text = string.Empty;
+        }
+
+        if (_lyricsVisibleInFlyout != showFlyoutLyrics)
+        {
+            _lyricsVisibleInFlyout = showFlyoutLyrics;
+            UpdateUILayout();
+        }
+    }
+
+    private static bool IsJapaneseLyrics(LyricsBridgeState state, string? text)
+    {
+        if (state.Language?.StartsWith("ja", StringComparison.OrdinalIgnoreCase) == true)
+            return true;
+
+        return text?.Any(character =>
+            character is >= '\u3040' and <= '\u30FF' or
+            >= '\u31F0' and <= '\u31FF' or
+            >= '\u4E00' and <= '\u9FFF') == true;
+    }
+
+    private void ApplyLyricsTypeface(bool useJapaneseTypeface)
+    {
+        foreach (TextBlock lyricBlock in new[] { LyricsPrevious, LyricsCurrent, LyricsNext })
+        {
+            if (useJapaneseTypeface)
+                lyricBlock.FontFamily = new FontFamily("Higure Gothic");
+            else
+                lyricBlock.ClearValue(TextElement.FontFamilyProperty);
+        }
+
+        LyricsPrevious.FontWeight = useJapaneseTypeface ? FontWeights.Bold : FontWeights.Normal;
+        LyricsCurrent.FontWeight = useJapaneseTypeface ? FontWeights.Bold : FontWeights.SemiBold;
+        LyricsNext.FontWeight = useJapaneseTypeface ? FontWeights.Bold : FontWeights.Normal;
+        LyricsCurrent.FontSize = 16;
+        LyricsCurrent.Opacity = 1;
+    }
+
+    private void AnimateCurrentLyric(string? currentLine)
+    {
+        if (string.IsNullOrWhiteSpace(currentLine) || string.Equals(_lastAnimatedLyric, currentLine, StringComparison.Ordinal))
+            return;
+
+        _lastAnimatedLyric = currentLine;
+        var scale = new ScaleTransform(0.96, 0.96);
+        LyricsCurrent.RenderTransformOrigin = new Point(0, 0.5);
+        LyricsCurrent.RenderTransform = scale;
+        LyricsCurrent.Opacity = 0;
+        LyricsCurrent.BeginAnimation(OpacityProperty, new DoubleAnimation(0.95, TimeSpan.FromMilliseconds(180)));
+        scale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1, TimeSpan.FromMilliseconds(180)));
+        scale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1, TimeSpan.FromMilliseconds(180)));
     }
 
     private void UpdateUILayout() // update the layout based on the settings
@@ -1186,6 +1324,7 @@ public partial class MainWindow : MicaWindow
             extraWidth = Math.Max(extraWidth, 72);
 
             int extraHeight = SettingsManager.Current.SeekbarEnabled && _mediaSessionSupportsSeekbar ? 36 : 0;
+            extraHeight += _lyricsVisibleInFlyout && SettingsManager.Current.LyricsShowInMediaFlyout ? 48 : 0;
 
             if (SettingsManager.Current.CompactLayout) // compact layout
             {
@@ -1245,6 +1384,8 @@ public partial class MainWindow : MicaWindow
         _centerTitleArtist = SettingsManager.Current.CenterTitleArtist;
         _seekBarEnabled = SettingsManager.Current.SeekbarEnabled;
         _alwaysDisplay = SettingsManager.Current.MediaFlyoutAlwaysDisplay;
+        _lyricsShowInMediaFlyout = SettingsManager.Current.LyricsShowInMediaFlyout;
+        _lyricsCurrentLineOnly = SettingsManager.Current.LyricsCurrentLineOnly;
     }
 
     private async void Back_Click(object sender, RoutedEventArgs e)
@@ -1416,6 +1557,11 @@ public partial class MainWindow : MicaWindow
             mediaManager.OnAnyPlaybackStateChanged -= CurrentSession_OnPlaybackStateChanged;
             mediaManager.OnAnyTimelinePropertyChanged -= MediaManager_OnAnyTimelinePropertyChanged;
             mediaManager.OnAnySessionClosed -= MediaManager_OnAnySessionClosed;
+            _lyricsBridgeService.StateChanged -= LyricsBridgeService_StateChanged;
+            _lyricsBridgeService.CommandReceived -= LyricsBridgeService_CommandReceived;
+            _spotifyLifetimeTimer?.Dispose();
+            _spotifyLifetimeTimer = null;
+            _lyricsBridgeService.Dispose();
 
             // dispose managed resources
             _positionTimer?.Change(Timeout.Infinite, Timeout.Infinite);

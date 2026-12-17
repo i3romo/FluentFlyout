@@ -4,6 +4,7 @@
 using FluentFlyout.Classes.Settings;
 using FluentFlyout.Classes.Utils;
 using FluentFlyoutWPF;
+using FluentFlyoutWPF.Classes.Services;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -43,6 +44,34 @@ public partial class TaskbarWidgetControl : UserControl
 
     private string _actualTitle = string.Empty;
     private string _actualArtist = string.Empty;
+    private string _metadataArtist = string.Empty;
+    private string _currentLyricLine = string.Empty;
+    private bool _currentLyricIsJapanese;
+    private bool _isShowingLyrics;
+    private bool _appliedLyricsTypeface;
+    private bool _appliedLyricsTiming;
+    private LyricsLine? _currentLyricData;
+    private int? _currentLyricPositionMs;
+    private bool _currentLyricIsPlaying;
+    private readonly List<(LyricsWord Word, int StartIndex, int EndIndex)> _karaokeWords = [];
+    private readonly List<(double StartWidth, double EndWidth, double StartMs, double EndMs)> _karaokeCharacters = [];
+    private long _lyricsProgressReceivedAt;
+    private long _lastKaraokeFrameAt;
+    private double _renderedLyricPositionMs;
+    private bool _hasRenderedLyricPosition;
+    private double _renderedScrollLeft;
+    private double _targetScrollLeft;
+    private bool _karaokeRenderingAttached;
+    private readonly FontFamily _defaultArtistFontFamily;
+    private readonly FontWeight _defaultArtistFontWeight;
+    private readonly double _defaultArtistFontSize;
+    private static readonly FontWeight SodaTitleFontWeight = FontWeight.FromOpenTypeWeight(500);
+    private static readonly FontWeight SodaLyricsFontWeight = FontWeight.FromOpenTypeWeight(600);
+    // WPF falls back per character: Latin stays on MiSans, and Thai (which MiSans
+    // lacks) comes from the system-installed Spotify Mix UI Thai.
+    private static readonly FontFamily SodaLyricsFont = new(
+        new Uri("pack://application:,,,/"),
+        "./Fonts/#MiSans VF, Spotify Mix UI Thai, Noto Sans KR, Noto Sans JP, Microsoft YaHei UI, Yu Gothic UI, Malgun Gothic, Segoe UI");
 
     // reference to main window for flyout functions
     private MainWindow? _mainWindow;
@@ -51,6 +80,13 @@ public partial class TaskbarWidgetControl : UserControl
     public TaskbarWidgetControl()
     {
         InitializeComponent();
+        _defaultArtistFontFamily = SongArtist.FontFamily;
+        _defaultArtistFontWeight = SongArtist.FontWeight;
+        _defaultArtistFontSize = SongArtist.FontSize;
+        SongTitle.FontFamily = SodaLyricsFont;
+        SongTitle.FontWeight = SodaTitleFontWeight;
+        Loaded += TaskbarWidgetControl_Loaded;
+        Unloaded += TaskbarWidgetControl_Unloaded;
 
         // Apply Windows theme colors (independent of the app theme setting)
         ApplyWindowsTheme();
@@ -75,6 +111,25 @@ public partial class TaskbarWidgetControl : UserControl
 
         // Initialize control order
         ReorderControls();
+    }
+
+    private void TaskbarWidgetControl_Loaded(object sender, RoutedEventArgs e)
+    {
+        if (_karaokeRenderingAttached) return;
+        CompositionTarget.Rendering += CompositionTarget_Rendering;
+        _karaokeRenderingAttached = true;
+    }
+
+    private void TaskbarWidgetControl_Unloaded(object sender, RoutedEventArgs e)
+    {
+        if (!_karaokeRenderingAttached) return;
+        CompositionTarget.Rendering -= CompositionTarget_Rendering;
+        _karaokeRenderingAttached = false;
+    }
+
+    private void CompositionTarget_Rendering(object? sender, EventArgs e)
+    {
+        RenderKaraokeFrame();
     }
 
     public void ReorderControls()
@@ -127,6 +182,7 @@ public partial class TaskbarWidgetControl : UserControl
 
         SongTitle.Foreground = foreground;
         SongArtist.Foreground = foreground;
+        SongArtistHighlight.Foreground = foreground;
         PreviousButton.Foreground = foreground;
         PlayPauseButton.Foreground = foreground;
         NextButton.Foreground = foreground;
@@ -221,7 +277,7 @@ public partial class TaskbarWidgetControl : UserControl
 
         if (!string.Equals(currentTitle, _cachedTitleText, StringComparison.Ordinal))
         {
-            _cachedTitleWidth = Math.Round(StringWidth.GetStringWidth(currentTitle, 400), 2);
+            _cachedTitleWidth = Math.Round(MeasureText(SongTitle, currentTitle), 2);
             _cachedTitleText = currentTitle;
             textChanged = true;
         }
@@ -290,7 +346,304 @@ public partial class TaskbarWidgetControl : UserControl
         bool isScrollingEnabled = SettingsManager.Current.TaskbarWidgetScrollingEnabled;
 
         UpdateMarquee(SongTitle, SongTitleContainer, _cachedTitleWidth, titleAvailableWidth, isScrollingEnabled);
-        UpdateMarquee(SongArtist, SongArtistContainer, _cachedArtistWidth, artistAvailableWidth, isScrollingEnabled);
+        // Lyrics should always remain readable in the compact taskbar area.  Keep the
+        // normal preference for metadata, but automatically marquee an overflowing
+        // lyric line even when metadata scrolling is disabled.
+        if (_isShowingLyrics && _karaokeWords.Count > 0)
+            RenderKaraokeFrame();
+        else
+            UpdateMarquee(SongArtist, SongArtistContainer, _cachedArtistWidth, artistAvailableWidth, isScrollingEnabled);
+    }
+
+    public bool UpdateLyrics(LyricsLine? currentLine, int? positionMs = null, bool isPlaying = false, bool isJapanese = false)
+    {
+        return Dispatcher.Invoke(() =>
+        {
+            bool lineChanged = !string.Equals(_currentLyricLine, currentLine?.Text, StringComparison.Ordinal)
+                || _currentLyricData?.StartMs != currentLine?.StartMs
+                || _currentLyricData?.EndMs != currentLine?.EndMs
+                || (_currentLyricData?.Words?.Count > 0) != (currentLine?.Words?.Count > 0);
+
+            _currentLyricData = currentLine;
+            _currentLyricLine = currentLine?.Text ?? string.Empty;
+            _currentLyricPositionMs = positionMs;
+            _currentLyricIsPlaying = isPlaying;
+            _currentLyricIsJapanese = isJapanese;
+            _lyricsProgressReceivedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+            RefreshSecondaryText();
+
+            if (_appliedLyricsTiming)
+            {
+                if (lineChanged || _karaokeWords.Count == 0)
+                    BuildKaraokeLayers();
+
+                RenderKaraokeFrame();
+            }
+
+            return lineChanged;
+        });
+    }
+
+    private void RefreshSecondaryText()
+    {
+        string newSubtitle = SettingsManager.Current.LyricsShowInTaskbar && !string.IsNullOrWhiteSpace(_currentLyricLine)
+            ? _currentLyricLine
+            : _metadataArtist;
+
+        bool showingLyrics = !string.IsNullOrWhiteSpace(_currentLyricLine) && SettingsManager.Current.LyricsShowInTaskbar;
+        bool useLyricsTypeface = showingLyrics;
+        bool hasKaraokeTiming = showingLyrics && SettingsManager.Current.LyricsKaraokeEnabled
+            && HasKaraokeTiming(_currentLyricData);
+        if (_actualArtist == newSubtitle && _isShowingLyrics == showingLyrics
+            && _appliedLyricsTypeface == useLyricsTypeface && _appliedLyricsTiming == hasKaraokeTiming)
+            return;
+
+        _actualArtist = newSubtitle;
+        _isShowingLyrics = showingLyrics;
+        _appliedLyricsTypeface = useLyricsTypeface;
+        _appliedLyricsTiming = hasKaraokeTiming;
+
+        // A lyric update happens more frequently than a metadata update. Stop the old
+        // line's animation before replacing the text so the new line always starts at
+        // its beginning instead of inheriting the previous marquee position.
+        if (SongArtist.RenderTransform is TranslateTransform transform)
+        {
+            transform.BeginAnimation(TranslateTransform.XProperty, null);
+            transform.X = 0;
+        }
+
+        SongArtist.Text = _actualArtist;
+        SongArtist.Opacity = showingLyrics ? 0.85 : 0.5;
+        SongArtist.FontFamily = useLyricsTypeface ? SodaLyricsFont : _defaultArtistFontFamily;
+        SongArtist.FontWeight = useLyricsTypeface ? SodaLyricsFontWeight : _defaultArtistFontWeight;
+        SongArtist.FontSize = useLyricsTypeface ? 13 : _defaultArtistFontSize;
+        SongArtist.Visibility = !string.IsNullOrEmpty(_actualArtist) ? Visibility.Visible : Visibility.Collapsed;
+        SongArtistHighlight.Text = _actualArtist;
+        SongArtistHighlight.FontFamily = SongArtist.FontFamily;
+        SongArtistHighlight.FontWeight = SongArtist.FontWeight;
+        SongArtistHighlight.FontSize = SongArtist.FontSize;
+        SongArtistHighlight.Visibility = hasKaraokeTiming
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+
+        // Update the cached measurement now. Waiting for the next taskbar positioning
+        // pass leaves UpdateMarquees() comparing the new lyric against the old artist
+        // width, which can incorrectly leave a long line ellipsized.
+        _cachedArtistText = _actualArtist;
+        _cachedArtistWidth = Math.Round(MeasureArtistText(_actualArtist), 2);
+
+        if (!hasKaraokeTiming)
+        {
+            _karaokeWords.Clear();
+            _karaokeCharacters.Clear();
+            UpdateMarquees();
+        }
+    }
+
+    private void BuildKaraokeLayers()
+    {
+        _karaokeWords.Clear();
+        _karaokeCharacters.Clear();
+        SongArtist.Text = _actualArtist;
+        SongArtistHighlight.Text = _actualArtist;
+
+        if (_currentLyricData is not { } line || !HasKaraokeTiming(line))
+            return;
+
+        // LINE_SYNCED has only start/end times. Treat the entire line as one
+        // timed segment, then distribute its duration across grapheme clusters
+        // below. This is a visual approximation, not claimed word timing.
+        List<LyricsWord> words = line.Words is { Count: > 0 } timedWords
+            ? timedWords
+            : [new LyricsWord { Text = line.Text, StartMs = line.StartMs, EndMs = line.EndMs }];
+
+        int cursor = 0;
+        foreach (LyricsWord word in words)
+        {
+            if (string.IsNullOrEmpty(word.Text))
+                continue;
+
+            int wordIndex = _actualArtist.IndexOf(word.Text, cursor, StringComparison.Ordinal);
+            if (wordIndex < cursor)
+                wordIndex = cursor;
+
+            int endIndex = Math.Min(wordIndex + word.Text.Length, _actualArtist.Length);
+            _karaokeWords.Add((word, wordIndex, endIndex));
+
+            string renderedWord = _actualArtist[wordIndex..endIndex];
+            int[] characterOffsets = System.Globalization.StringInfo.ParseCombiningCharacters(renderedWord);
+            if (characterOffsets.Length > 0)
+            {
+                double characterDuration = Math.Max(word.EndMs - word.StartMs, 1) / (double)characterOffsets.Length;
+                for (int characterIndex = 0; characterIndex < characterOffsets.Length; characterIndex++)
+                {
+                    int startIndex = wordIndex + characterOffsets[characterIndex];
+                    int characterEndIndex = characterIndex + 1 < characterOffsets.Length
+                        ? wordIndex + characterOffsets[characterIndex + 1]
+                        : endIndex;
+                    _karaokeCharacters.Add((
+                        MeasureArtistText(_actualArtist[..startIndex]),
+                        MeasureArtistText(_actualArtist[..characterEndIndex]),
+                        word.StartMs + (characterDuration * characterIndex),
+                        word.StartMs + (characterDuration * (characterIndex + 1))));
+                }
+            }
+            cursor = endIndex;
+        }
+
+        SongArtist.Width = double.NaN;
+        SongArtistHighlight.Width = double.NaN;
+        SongArtist.TextTrimming = TextTrimming.None;
+        SongArtistHighlight.TextTrimming = TextTrimming.None;
+        SongArtist.Opacity = 0.5;
+        SongArtistHighlight.Opacity = 0.9;
+        SongArtistHighlight.Visibility = Visibility.Visible;
+        SongArtistContainer.OpacityMask = null;
+        ResetAnimatedValue(SongArtist.RenderTransform as TranslateTransform, 0);
+        ResetAnimatedValue(SongArtistHighlight.RenderTransform as TranslateTransform, 0);
+        SetHighlightClip(0);
+        _renderedScrollLeft = 0;
+        _targetScrollLeft = 0;
+        _hasRenderedLyricPosition = false;
+        _lastKaraokeFrameAt = System.Diagnostics.Stopwatch.GetTimestamp();
+    }
+
+    private static bool HasKaraokeTiming(LyricsLine? line) =>
+        line is not null && (line.Words is { Count: > 0 } || line.EndMs > line.StartMs);
+
+    private void RenderKaraokeFrame()
+    {
+        double availableWidth = SongArtistContainer.Width;
+        if (!_isShowingLyrics || _karaokeCharacters.Count == 0 || availableWidth <= 0 || double.IsNaN(availableWidth)
+            || SongArtist.RenderTransform is not TranslateTransform baseTransform
+            || SongArtistHighlight.RenderTransform is not TranslateTransform highlightTransform)
+            return;
+
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        double deltaSeconds = _lastKaraokeFrameAt == 0
+            ? 0
+            : Math.Clamp((now - _lastKaraokeFrameAt) / (double)System.Diagnostics.Stopwatch.Frequency, 0, 0.1);
+        _lastKaraokeFrameAt = now;
+
+        double revealWidth = GetKaraokeRevealWidth(GetSmoothedLyricPositionMs(now, deltaSeconds));
+        SetHighlightClip(revealWidth);
+
+        double maxScrollLeft = Math.Max(0, _cachedArtistWidth - availableWidth);
+        if (maxScrollLeft <= 0)
+        {
+            _renderedScrollLeft = 0;
+            _targetScrollLeft = 0;
+        }
+        else
+        {
+            // Match Soda's taskbar widget camera: wait until the sung position reaches
+            // 90% of the viewport, then ease it toward the 10% anchor.
+            double visibleAnchorX = revealWidth - _renderedScrollLeft;
+            double triggerX = availableWidth * 0.9;
+            double anchorX = availableWidth * 0.1;
+
+            if (revealWidth < _renderedScrollLeft || visibleAnchorX > triggerX)
+                _targetScrollLeft = Math.Clamp(revealWidth - anchorX, 0, maxScrollLeft);
+            else
+                _targetScrollLeft = Math.Clamp(_targetScrollLeft, 0, maxScrollLeft);
+
+            double difference = _targetScrollLeft - _renderedScrollLeft;
+            if (Math.Abs(difference) < 0.5)
+                _renderedScrollLeft = _targetScrollLeft;
+            else
+                _renderedScrollLeft += difference * (1 - Math.Exp(-5 * deltaSeconds));
+        }
+
+        baseTransform.X = -_renderedScrollLeft;
+        highlightTransform.X = -_renderedScrollLeft;
+    }
+
+    private double GetInterpolatedLyricPositionMs(long now)
+    {
+        double positionMs = _currentLyricPositionMs ?? _currentLyricData?.StartMs ?? 0;
+        if (_currentLyricIsPlaying && _lyricsProgressReceivedAt > 0)
+            positionMs += Math.Max(
+                (now - _lyricsProgressReceivedAt) * 1000.0 / System.Diagnostics.Stopwatch.Frequency,
+                0);
+        return positionMs;
+    }
+
+    private double GetSmoothedLyricPositionMs(long now, double deltaSeconds)
+    {
+        double targetPositionMs = GetInterpolatedLyricPositionMs(now);
+        if (!_hasRenderedLyricPosition || Math.Abs(targetPositionMs - _renderedLyricPositionMs) > 750)
+        {
+            _renderedLyricPositionMs = targetPositionMs;
+            _hasRenderedLyricPosition = true;
+            return _renderedLyricPositionMs;
+        }
+
+        // Drive karaoke from the render clock instead of restarting its timeline on
+        // every 100 ms bridge update. Small timing corrections are blended in so the
+        // fill remains continuous like Soda, while seeks still snap immediately.
+        if (_currentLyricIsPlaying)
+            _renderedLyricPositionMs += deltaSeconds * 1000;
+
+        double timingErrorMs = targetPositionMs - _renderedLyricPositionMs;
+        if (Math.Abs(timingErrorMs) > 1)
+            _renderedLyricPositionMs += timingErrorMs * (1 - Math.Exp(-4 * deltaSeconds));
+
+        return _renderedLyricPositionMs;
+    }
+
+    private double GetKaraokeRevealWidth(double positionMs)
+    {
+        foreach (var item in _karaokeCharacters)
+        {
+            if (positionMs <= item.StartMs)
+                return item.StartWidth;
+            if (positionMs < item.EndMs && item.EndMs > item.StartMs)
+            {
+                double progress = (positionMs - item.StartMs) / (item.EndMs - item.StartMs);
+                return item.StartWidth + ((item.EndWidth - item.StartWidth) * Math.Clamp(progress, 0, 1));
+            }
+        }
+
+        return _cachedArtistWidth;
+    }
+
+    private double MeasureArtistText(string text) => MeasureText(SongArtist, text);
+
+    private static double MeasureText(System.Windows.Controls.TextBlock textBlock, string text)
+    {
+        if (string.IsNullOrEmpty(text))
+            return 0;
+
+        var typeface = new Typeface(
+            textBlock.FontFamily,
+            textBlock.FontStyle,
+            textBlock.FontWeight,
+            textBlock.FontStretch);
+        var formattedText = new FormattedText(
+            text,
+            System.Globalization.CultureInfo.CurrentCulture,
+            FlowDirection.LeftToRight,
+            typeface,
+            textBlock.FontSize,
+            Brushes.Black,
+            null,
+            1);
+        return formattedText.WidthIncludingTrailingWhitespace;
+    }
+
+    private static void ResetAnimatedValue(TranslateTransform? transform, double value)
+    {
+        if (transform is null) return;
+        transform.BeginAnimation(TranslateTransform.XProperty, null);
+        transform.X = value;
+    }
+
+    private void SetHighlightClip(double width)
+    {
+        if (SongArtistHighlight.Clip is not RectangleGeometry clip)
+            return;
+
+        clip.Rect = new Rect(0, 0, Math.Max(width, 0), 19);
     }
 
     private void UpdateMarquee(System.Windows.Controls.TextBlock textBlock, Canvas container, double textWidth, double availableWidth, bool isEnabled)
@@ -349,7 +702,7 @@ public partial class TaskbarWidgetControl : UserControl
                 string spacer = "\u00A0\u00A0\u00A0\u00A0\u00A0";
                 textBlock.Text = origText + spacer + origText;
 
-                double spacerWidth = StringWidth.GetStringWidth(spacer, 400);
+                double spacerWidth = MeasureText(textBlock, spacer);
                 double scrollDistance = textWidth + spacerWidth;
 
                 double durationToScroll = scrollDistance / speed;
@@ -506,7 +859,7 @@ public partial class TaskbarWidgetControl : UserControl
             string newTitle = !string.IsNullOrEmpty(title) ? title : "-";
             string newArtist = !string.IsNullOrEmpty(artist) ? artist : "-";
 
-            if (_actualTitle != newTitle || _actualArtist != newArtist)
+            if (_actualTitle != newTitle || _metadataArtist != newArtist)
             {
                 // changed info
                 if (SettingsManager.Current.TaskbarWidgetAnimated)
@@ -515,16 +868,17 @@ public partial class TaskbarWidgetControl : UserControl
                 }
 
                 _actualTitle = newTitle;
-                _actualArtist = newArtist;
+                _metadataArtist = newArtist;
 
                 SongTitle.Text = _actualTitle;
-                SongArtist.Text = _actualArtist;
+                RefreshSecondaryText();
             }
 
             // Update tooltip with song info
             SongInfoStackPanel.ToolTip = string.Empty;
             SongInfoStackPanel.ToolTip += !string.IsNullOrEmpty(title) ? title : string.Empty;
             SongInfoStackPanel.ToolTip += !string.IsNullOrEmpty(artist) ? "\n\n" + artist : string.Empty;
+            SongInfoStackPanel.ToolTip += !string.IsNullOrEmpty(_currentLyricLine) ? "\n\n" + _currentLyricLine : string.Empty;
 
             if (SettingsManager.Current.TaskbarWidgetControlsEnabled)
             {
@@ -563,7 +917,7 @@ public partial class TaskbarWidgetControl : UserControl
             }
 
             SongTitle.Visibility = Visibility.Visible;
-            SongArtist.Visibility = !string.IsNullOrEmpty(artist) ? Visibility.Visible : Visibility.Collapsed; // hide artist if it's not available
+            SongArtist.Visibility = !string.IsNullOrEmpty(_actualArtist) ? Visibility.Visible : Visibility.Collapsed; // hide artist if it's not available
             SongInfoStackPanel.Visibility = Visibility.Visible;
             BackgroundImage.Visibility = SettingsManager.Current.TaskbarWidgetBackgroundBlur ? Visibility.Visible : Visibility.Collapsed;
 

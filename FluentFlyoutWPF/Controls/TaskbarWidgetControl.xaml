@@ -50,6 +50,14 @@
                                         <TranslateTransform />
                                     </TextBlock.RenderTransform>
                                 </TextBlock>
+                                <TextBlock x:Name="SongArtistHighlight" Text="" FontWeight="Normal" Opacity="1" Visibility="Collapsed">
+                                    <TextBlock.RenderTransform>
+                                        <TranslateTransform />
+                                    </TextBlock.RenderTransform>
+                                    <TextBlock.Clip>
+                                        <RectangleGeometry Rect="0,0,0,19" />
+                                    </TextBlock.Clip>
+                                </TextBlock>
                             </Canvas>
                         </StackPanel>
 

@@ -113,6 +113,11 @@
                                         ToolTipService.VerticalOffset="-16">
                                 <TextBlock Name="SongTitle" Text="Song Title" FontSize="14" FontWeight="Medium" TextTrimming="CharacterEllipsis" />
                                 <TextBlock Name="SongArtist" Text="Artist Name" FontSize="14" FontWeight="Medium" Opacity="0.5" TextTrimming="CharacterEllipsis" />
+                                <StackPanel Name="LyricsStackPanel" Margin="0,6,0,0" Visibility="Collapsed">
+                                    <TextBlock Name="LyricsPrevious" FontSize="11" Opacity="0.35" TextTrimming="CharacterEllipsis" />
+                                    <TextBlock Name="LyricsCurrent" FontSize="13" FontWeight="SemiBold" Opacity="0.95" TextTrimming="CharacterEllipsis" />
+                                    <TextBlock Name="LyricsNext" FontSize="11" Opacity="0.35" TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
                             </StackPanel>
                         </StackPanel>
                         <StackPanel Name="ControlsStackPanel" Orientation="Horizontal" HorizontalAlignment="Right" Height="35" Width="184" Margin="12,8,0,0">

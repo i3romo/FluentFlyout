@@ -4,6 +4,7 @@
 using FluentFlyout.Classes.Settings;
 using FluentFlyoutWPF;
 using FluentFlyoutWPF.Classes;
+using FluentFlyoutWPF.Classes.Services;
 using FluentFlyoutWPF.Classes.Utils;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -728,6 +729,13 @@ on_error:
         {
             Visibility = Visibility.Visible;
         });
+    }
+
+    public void UpdateLyrics(LyricsLine? currentLine, int? positionMs = null, bool isPlaying = false, bool isJapanese = false)
+    {
+        bool lineChanged = Widget.UpdateLyrics(currentLine, positionMs, isPlaying, isJapanese);
+        if (lineChanged)
+            Dispatcher.BeginInvoke(() => UpdatePosition(), DispatcherPriority.Background);
     }
 
     private (bool, Rect) GetTaskbarXamlElementRect(IntPtr taskbarHandle, ref AutomationElement? elementCache, string elementName)

@@ -63,6 +63,61 @@ public partial class UserSettings : ObservableObject
     public partial bool PlayerInfoEnabled { get; set; }
 
     /// <summary>
+    /// Enable the local Spicetify lyrics bridge.
+    /// </summary>
+    [ObservableProperty]
+    public partial bool LyricsBridgeEnabled { get; set; }
+
+    /// <summary>
+    /// Show the current lyric line in the taskbar widget.
+    /// </summary>
+    [ObservableProperty]
+    public partial bool LyricsShowInTaskbar { get; set; }
+
+    /// <summary>
+    /// Show lyrics in the media flyout.
+    /// </summary>
+    [ObservableProperty]
+    public partial bool LyricsShowInMediaFlyout { get; set; }
+
+    /// <summary>
+    /// Show only the current lyric line in the media flyout.
+    /// </summary>
+    [ObservableProperty]
+    public partial bool LyricsCurrentLineOnly { get; set; }
+
+    /// <summary>
+    /// Fill the taskbar lyric word by word (karaoke). Off shows the plain line.
+    /// </summary>
+    [ObservableProperty]
+    public partial bool LyricsKaraokeEnabled { get; set; }
+
+    /// <summary>
+    /// Request lyrics from the Spicy Lyrics API before the Spicetify fallbacks.
+    /// </summary>
+    [ObservableProperty]
+    public partial bool LyricsSpicyApiEnabled { get; set; }
+
+    /// <summary>
+    /// Let Spotify (via the Spicetify extension) start FluentFlyout through the
+    /// fluentflyout:// protocol, and exit FluentFlyout when Spotify closes.
+    /// </summary>
+    [ObservableProperty]
+    public partial bool LaunchWithSpotify { get; set; }
+
+    /// <summary>
+    /// Preferred lyrics provider. 0 = automatic.
+    /// </summary>
+    [ObservableProperty]
+    public partial int LyricsPreferredSource { get; set; }
+
+    /// <summary>
+    /// Reserved for romanization/translation display.
+    /// </summary>
+    [ObservableProperty]
+    public partial bool LyricsRomanizationEnabled { get; set; }
+
+    /// <summary>
     /// Enable repeat button
     /// </summary>
     [ObservableProperty]
@@ -697,6 +752,15 @@ public partial class UserSettings : ObservableObject
         Position = 0;
         FlyoutAnimationSpeed = 2;
         PlayerInfoEnabled = true;
+        LyricsBridgeEnabled = true;
+        LyricsShowInTaskbar = true;
+        LyricsShowInMediaFlyout = true;
+        LyricsCurrentLineOnly = false;
+        LyricsKaraokeEnabled = true;
+        LyricsSpicyApiEnabled = true;
+        LaunchWithSpotify = true;
+        LyricsPreferredSource = 0;
+        LyricsRomanizationEnabled = false;
         RepeatEnabled = false;
         ShuffleEnabled = false;
         Startup = true;
@@ -1009,6 +1073,19 @@ public partial class UserSettings : ObservableObject
     {
         if (oldValue == newValue || _initializing) return;
         BitmapHelper.GetDominantColors(1);
+    }
+
+    partial void OnLyricsBridgeEnabledChanged(bool oldValue, bool newValue)
+    {
+        if (oldValue == newValue || _initializing) return;
+
+        if (Application.Current.MainWindow is MainWindow mainWindow)
+        {
+            if (newValue)
+                mainWindow.EnsureLyricsBridgeStarted();
+
+            mainWindow.taskbarWindow?.UpdateLyrics(null);
+        }
     }
 
     partial void OnAppFilteringEnabledChanged(bool oldValue, bool newValue)

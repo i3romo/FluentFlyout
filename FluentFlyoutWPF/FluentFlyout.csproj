@@ -39,8 +39,16 @@
     <None Remove="Resources\Onboarding\LockKeysFlyout.png" />
     <None Remove="Resources\Onboarding\MediaFlyout.png" />
     <None Remove="Resources\Onboarding\Taskbar.png" />
+    <None Remove="Fonts\SpotifyMixUI-Regular.ttf" />
+    <None Remove="Fonts\SpotifyMixUI-Bold.ttf" />
+    <None Remove="Fonts\MiSans-Medium.ttf" />
+    <None Remove="Fonts\MiSans-Semibold.ttf" />
   </ItemGroup>
   <ItemGroup>
+    <Resource Include="Fonts\SpotifyMixUI-Regular.ttf" />
+    <Resource Include="Fonts\SpotifyMixUI-Bold.ttf" />
+    <Resource Include="Fonts\MiSans-Medium.ttf" />
+    <Resource Include="Fonts\MiSans-Semibold.ttf" />
     <PackageReference Include="Dubya.WindowsMediaController" Version="2.5.6" />
     <PackageReference Include="MicaWPF" Version="6.3.2" />
 	<PackageReference Include="Microsoft.Toolkit.Uwp.Notifications" Version="7.1.3" />
