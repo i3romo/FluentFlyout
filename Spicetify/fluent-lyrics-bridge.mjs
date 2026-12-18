@@ -667,7 +667,7 @@
       container.insertBefore(wrapper, target);
     }
     let placeQueued = false;
-    new MutationObserver(() => {
+    const topBarObserver = new MutationObserver(() => {
       if (placeQueued) return;
       placeQueued = true;
       // setTimeout, not requestAnimationFrame: rAF never fires while the Spotify
@@ -676,8 +676,23 @@
         placeQueued = false;
         placeButton();
       }, 50);
-    }).observe(document.body, { childList: true, subtree: true });
-    placeButton();
+    });
+    // Watch only the right-hand top bar group, not the whole document: a
+    // subtree observer on document.body fired on every UI change (lyrics
+    // animation, page navigation) and slowed Spotify down. When Spotify
+    // re-mounts the top bar, the slow check below moves the observer over.
+    let observedContainer = null;
+    function watchTopBar() {
+      const container = document.querySelector(".main-topBar-topbarContentRight");
+      if (container && container !== observedContainer) {
+        topBarObserver.disconnect();
+        topBarObserver.observe(container, { childList: true });
+        observedContainer = container;
+      }
+      placeButton();
+    }
+    setInterval(watchTopBar, 1000);
+    watchTopBar();
 
     function toggle(force) {
       const open = force ?? panel.hidden;
